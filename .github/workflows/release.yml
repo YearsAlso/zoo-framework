@@ -238,7 +238,7 @@ jobs:
           done
 
       - name: Create or update pull request
-        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1  # v8
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03  # v8
         with:
           # 用 PAT 而非 GITHUB_TOKEN：GITHUB_TOKEN 建 PR 会被平台拒绝（见文件头的
           # RELEASE_PAT 说明）。副作用是这件事变好了 —— 由 PAT 建的 PR 会正常触发
@@ -348,7 +348,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: 开 back-merge PR
-        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1  # v8
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03  # v8
         with:
           # 同 bump PR：需 RELEASE_PAT（理由见文件头）。分支名带 sha 保证每轮唯一，
           # 不复用上一轮 head；无工作区改动时 PR diff 即 main 领先 dev 的提交。
@@ -544,7 +544,7 @@ jobs:
           echo "EOF" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3
         with:
           tag_name: ${{ github.ref_name }}
           name: Release ${{ github.ref_name }}
