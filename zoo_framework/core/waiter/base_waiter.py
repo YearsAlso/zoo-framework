@@ -257,6 +257,18 @@ class BaseWaiter:
         self.model.prepare_workers(candidate)
         self.core.add_worker(worker)
 
+    def remove_worker(self, worker: BaseWorker) -> None:
+        """Drop a Worker from scheduling.
+
+        The counterpart of ``add_worker``. Removal stops future dispatch; it
+        does not destroy the Worker and does not interrupt an execution that
+        is already running.
+
+        Args:
+            worker: the Worker to remove from scheduling
+        """
+        self.core.remove_worker(worker)
+
     def __del__(self):
         # No cleanup that may raise during teardown: an exception out of __del__
         # would only be printed to stderr

@@ -23,8 +23,12 @@ master = Master()
 config = MasterConfig(config_path="./config.json", enable_svm=True)
 master = Master(config)
 
-# 注册 Worker
+# 注册 Worker。注册名已被占用时抛出 ValueError，不会覆盖原 Worker。
 master.register_worker("MyWorker", MyWorkerClass)
+
+# 按注册名收回。空闲时立即销毁；若正在执行，先停止后续派发，
+# 等这一次自己结束后再销毁。不会强制结束正在运行的执行。
+master.unregister_worker("MyWorker")
 
 # 运行（阻塞）
 master.run()
