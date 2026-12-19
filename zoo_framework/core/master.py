@@ -20,6 +20,9 @@ from .master_boundary import master_boundary
 from .params_factory import ParamsFactory
 from .worker_registry import get_worker_registry
 
+#: 注册尚未完成时占住注册名，避免并发的同名注册互相覆盖。
+_REGISTERING = object()
+
 
 class SVMWorker:
     """SVM (State Vector Machine) Worker - per-worker health metrics."""
@@ -247,6 +250,11 @@ class Master:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task | None = None
         self._shutdown_done = False
+        # 注册名 -> 实例。收回按注册名查找；实例名带序号，不能当作收回名字。
+        self._registered: dict[str, Any] = {}
+        # 已要求收回、但当前这一次执行尚未结束的注册名。
+        self._retracting: dict[str, Any] = {}
+        self._lifecycle_lock = threading.RLock()
 
         # Load config
         ParamsFactory(self.config.config_path)
@@ -342,7 +350,11 @@ class Master:
         self.waiter = WaiterFactory.get_waiter()
 
         # Hand the Workers to the Waiter
-        self.waiter.call_workers(list(self.worker_registry.get_all_workers().values()))
+        workers = self.worker_registry.get_all_workers()
+        self.waiter.call_workers(list(workers.values()))
+        with self._lifecycle_lock:
+            self._registered.update(workers)
+        self.waiter.core.add_settle_listener(self._on_worker_settled)
 
     def change_waiter(self, waiter) -> None:
         """Change the Waiter.
@@ -372,20 +384,89 @@ class Master:
             worker_class: the Worker class
             metadata: metadata
         """
-        self.worker_registry.register_class(name, worker_class, metadata)
+        with self._lifecycle_lock:
+            if name in self._registered or name in self._retracting:
+                raise ValueError(f"Worker '{name}' is already registered")
+            # 先占住名字，避免两个并发注册都通过检查后互相覆盖。
+            self._registered[name] = _REGISTERING
 
-        # The scheduling list is held by the Waiter: registering in the registry
-        # alone does not get the Worker dispatched - it must be added to
-        # scheduling too, or a runtime-registered Worker would never execute.
-        worker = self.worker_registry.get_worker(name)
-        if worker is None:
-            return
+        try:
+            self.worker_registry.register_class(name, worker_class, metadata)
 
-        self.waiter.add_worker(worker)
+            # The scheduling list is held by the Waiter: registering in the registry
+            # alone does not get the Worker dispatched - it must be added to
+            # scheduling too, or a runtime-registered Worker would never execute.
+            worker = self.worker_registry.get_worker(name)
+            if worker is None:
+                with self._lifecycle_lock:
+                    if self._registered.get(name) is _REGISTERING:
+                        self._registered.pop(name, None)
+                return
+
+            self.waiter.add_worker(worker)
+            with self._lifecycle_lock:
+                self._registered[name] = worker
+        except Exception:
+            with self._lifecycle_lock:
+                if self._registered.get(name) is _REGISTERING:
+                    self._registered.pop(name, None)
+            raise
 
         # Register to SVM when SVM is enabled（与派发侧事实的身份口径一致）
         if self.svm_worker:
             self.svm_worker.register_worker(worker.registry_name, worker)
+
+    def unregister_worker(self, name: str) -> None:
+        """Retract a Worker by the name it was registered under.
+
+        Retraction stops future dispatch. If the Worker is idle, its destroy
+        hook runs before this method returns. If it is still executing, this
+        method returns after dispatch has stopped and the destroy hook runs
+        after that execution settles. The system MUST NOT claim it terminated
+        a still-running Worker.
+
+        Args:
+            name: the registration name, not the Worker instance name
+
+        Raises:
+            ValueError: the name is not currently registered
+        """
+        with self._lifecycle_lock:
+            worker = self._registered.get(name)
+            if worker is None or worker is _REGISTERING:
+                raise ValueError(f"Worker '{name}' is not registered")
+            self._registered.pop(name, None)
+            # 名字在销毁完成前仍算占用，避免收回途中被同名注册顶替。
+            self._retracting[name] = worker
+
+        # 先撤出调度，再判断是否仍在执行，避免撤下前又被派发一次。
+        # 不能只看在飞表：超时熔断会清掉在飞记录，但这一次执行可能还没结束。
+        self.waiter.remove_worker(worker)
+        if not self.waiter.core.is_unsettled(worker):
+            with self._lifecycle_lock:
+                pending = self._retracting.pop(name, None)
+            if pending is worker:
+                self._finish_retract(name, worker)
+
+    def _on_worker_settled(self, worker: Any) -> None:
+        """Destroy a Worker whose retraction was waiting for this execution to end."""
+        with self._lifecycle_lock:
+            pending = [(name, item) for name, item in self._retracting.items() if item is worker]
+            for name, _item in pending:
+                self._retracting.pop(name, None)
+        for name, item in pending:
+            self._finish_retract(name, item)
+
+    def _finish_retract(self, name: str, worker: Any) -> None:
+        """Unregister one retracted Worker and drop its health entry.
+
+        Destroy runs once: the registry entry is removed here, so a later
+        shutdown does not see this Worker again.
+        """
+        if self.worker_registry.get_worker(name) is worker:
+            self.worker_registry.unregister(name)
+        if self.svm_worker:
+            self.svm_worker.unregister_worker(worker.registry_name)
 
     async def perform(self) -> None:
         """The task main loop."""
@@ -488,6 +569,9 @@ class Master:
         if registry is not None:
             for name in list(registry.get_all_workers().keys()):
                 registry.unregister(name)
+        with self._lifecycle_lock:
+            self._registered.clear()
+            self._retracting.clear()
 
         LogUtils.info("👋 Master stopped")
 

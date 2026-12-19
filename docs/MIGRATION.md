@@ -70,6 +70,10 @@ master.register_worker("OrderSync", OrderSync)  # 注册的是**类**
 
 **仅影响显式使用了 `@worker` 的代码。** 使用 `Master.register_worker(name, cls)` 的代码不受影响。
 
+## 同名再次 `register_worker` 不再覆盖
+
+`Master.register_worker` 遇到已经启用、或正在收回的同名 Worker 时，改为抛出 `ValueError`，错误信息包含该注册名，不再静默覆盖。需要换一个同名 Worker 时，先调用 `Master.unregister_worker(name)`，等收回完成后再注册。收回不会强制结束正在运行的那一次执行。
+
 > **导入陷阱**：`from zoo_framework.core.aop import worker` 拿到的是**模块**（不是装饰器），
 > 因此 `@worker(...)` 会报 `TypeError: 'module' object is not callable`。
 > 模块 `zoo_framework/core/aop/worker.py` 为留一个 minor 周期的迁移窗口而保留，

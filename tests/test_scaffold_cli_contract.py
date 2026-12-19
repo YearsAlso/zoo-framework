@@ -553,11 +553,24 @@ def _noop_run(*_args, **_kwargs):
 
 
 def _boot(entry, monkeypatch):
-    """按生成入口的方式启动一次，但不进入 master.run() 的无限循环."""
+    """按生成入口的方式启动一次，但不进入 master.run() 的无限循环.
+
+    返回这次构造的管理器。同名注册不再覆盖，调用方若要在同一进程里再启动一次，
+    必须先停掉这一次，否则注册名仍被占用。
+    """
     from zoo_framework.core.master import Master
 
+    created = []
+    original_init = Master.__init__
+
+    def _tracking_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(Master, "__init__", _tracking_init)
     monkeypatch.setattr(Master, "run", _noop_run)
     entry.main()
+    return created[-1]
 
 
 class TestGeneratedModulesAreLoaded:
@@ -642,11 +655,15 @@ class TestGeneratedModulesAreLoaded:
 
             project = base / "app"
             monkeypatch.chdir(project)
+            master = None
             try:
                 entry = _import_entry(project)
-                _boot(entry, monkeypatch)
+                master = _boot(entry, monkeypatch)
 
                 conf_module = sys.modules["conf.demo_conf"]
                 assert conf_module.executed is True, f"第 {index + 1} 次生成的 conf 钩子未被执行"
             finally:
+                # 同名注册不再覆盖。上一次管理器不先停机，下一次启动会因注册名仍被占用而失败。
+                if master is not None:
+                    master.shutdown()
                 _reset_generated_state(project / "src")

@@ -12,9 +12,10 @@ re-implement them:
 3. **Shutdown resource reclamation** (the ``shutdown`` path) - stop
    dispatching, clear the in-flight table; reclaiming the concurrency container
    (e.g. a thread pool) is provided by the model via ``teardown``.
-4. **Runtime registration** (``add_worker``) - the scheduling list is owned by
-   this core; being listed in a registry alone is not enough for a Worker to be
-   dispatched.
+4. **Runtime registration and removal** (``add_worker`` / ``remove_worker``) -
+   the scheduling list is owned by this core; being listed in a registry alone
+   is not enough for a Worker to be dispatched, and deleting the registry entry
+   alone does not stop dispatch.
 5. **Period scheduling** (``is_due`` / ``jitter`` / ``skipped_count``) - period
    and phase are **per-Worker** declarations, independent of the concurrency
    primitive; if each model implemented its own, the absolute sequence, skip
@@ -91,8 +92,15 @@ class WorkerDispatchCore:
         # 策略解析缓存（#47 P1）：worker 名 -> 属性键 -> 已解析值。此前每轮每个
         # Worker 都重走"自报→覆盖→默认"三段并现拼参数字符串键（实测 9.4 µs/任务，
         # 占提交侧 33%）；解析结果在 Worker 存续期内是静态的（配置无运行期重载），
-        # 失效入口只有 set_workers / add_worker(同名) / clear 三处。
+        # 失效入口只有 set_workers / add_worker(同名) / remove_worker / clear。
         self._policy_cache: dict[tuple[str, str], object] = {}
+        # 结算回调：收回若撞上正在执行的这一次，由结算路径通知管理器再销毁。
+        self._settle_listeners: list = []
+        # 已开始、尚未结算或回滚的执行。超时会清掉在飞表，但线程可能仍在跑，
+        # 所以这份记录只在结算或派发失败回滚时清除。
+        self._unsettled: set = set()
+        # 已从调度名单移除的实例。调度轮可能在移除前就选中了它，派发时必须拒绝。
+        self._removed: set = set()
 
     # ---------------------------------------------------------------- 调度列表
 
@@ -100,6 +108,8 @@ class WorkerDispatchCore:
         """Set the list of Workers participating in scheduling."""
         with self._lock:
             self.workers = list(worker_list)
+            for worker in self.workers:
+                self._removed.discard(worker)
             # 调度列表整体替换：旧列表的策略条目全部作废
             self._policy_cache.clear()
 
@@ -121,8 +131,28 @@ class WorkerDispatchCore:
             # 同名重注册（如 Master.register_worker 覆盖旧实例）时旧解析作废；
             # 新名字无需动作——缓存惰性填充。
             self._invalidate_policy(worker.name)
+            self._removed.discard(worker)
             if worker not in self.workers:
                 self.workers.append(worker)
+
+    def remove_worker(self, worker) -> None:
+        """Drop a Worker from the scheduling list.
+
+        Removal stops future dispatch only. An execution already in flight is
+        left alone and still settles; this method MUST NOT destroy the Worker.
+        """
+        if worker is None:
+            return
+        with self._lock:
+            self.workers = [item for item in self.workers if item is not worker]
+            self._removed.add(worker)
+            self._invalidate_policy(worker.name)
+
+    def add_settle_listener(self, listener) -> None:
+        """Register a callback invoked with the Worker after each settlement."""
+        with self._lock:
+            if listener not in self._settle_listeners:
+                self._settle_listeners.append(listener)
 
     def retain_looping(self, workers) -> list:
         """Filter the Workers that stay in the scheduling list after this round.
@@ -149,6 +179,16 @@ class WorkerDispatchCore:
     def is_inflight(self, worker) -> bool:
         with self._lock:
             return worker.name in self.worker_props
+
+    def is_unsettled(self, worker) -> bool:
+        """Whether this Worker still has an execution that has not settled.
+
+        Unlike ``is_inflight``, a timeout does not clear this record: the
+        in-flight table is dropped when the Worker is circuit-broken, but the
+        thread may still be running until settlement.
+        """
+        with self._lock:
+            return worker in self._unsettled
 
     def is_broken(self, worker) -> bool:
         with self._lock:
@@ -368,9 +408,13 @@ class WorkerDispatchCore:
             "identity": current_identity(),
         }
         with self._lock:
+            # 调度轮可能在移除前就选中了该实例；移除之后不得再开始执行。
+            if worker in self._removed:
+                return None
             if worker.name in self.worker_props:
                 return None
             self.worker_props[worker.name] = handle
+            self._unsettled.add(worker)
         return handle
 
     def attach_container(self, worker, container) -> None:
@@ -381,9 +425,15 @@ class WorkerDispatchCore:
                 handle["container"] = container
 
     def abort(self, worker) -> None:
-        """Roll back the registration: clear the entry on dispatch failure so the next round can retry."""
+        """Roll back the registration: clear the entry on dispatch failure so the next round can retry.
+
+        The execution never started, so a retraction waiting on this dispatch
+        is notified the same way settlement notifies it.
+        """
         with self._lock:
             self.worker_props.pop(worker.name, None)
+            self._unsettled.discard(worker)
+        self._notify_settled(worker)
 
     # ---------------------------------------------------------------- 结算收口
 
@@ -407,6 +457,7 @@ class WorkerDispatchCore:
         """
         with self._lock:
             handle = self.worker_props.pop(worker.name, None)
+            self._unsettled.discard(worker)
             self._completed += 1
 
         # 内核只生产事实（变更 wire-svm-metrics / #246）：把本次执行的**不可变**事实
@@ -428,21 +479,38 @@ class WorkerDispatchCore:
             result.run_id = identity.run_id
             result.session_id = identity.session_id
 
-        if error is not None:
-            LogUtils.error(
-                f"Worker {worker.name} execution failed: {error}", self.__class__.__name__
-            )
-            return
-
-        if result is None:
-            return
-
         try:
-            EventReactorManager().dispatch(result.topic, result)
-        except Exception as e:
-            LogUtils.error(
-                f"Worker {worker.name} result reporting failed: {e}", self.__class__.__name__
-            )
+            if error is not None:
+                LogUtils.error(
+                    f"Worker {worker.name} execution failed: {error}", self.__class__.__name__
+                )
+                return
+
+            if result is None:
+                return
+
+            try:
+                EventReactorManager().dispatch(result.topic, result)
+            except Exception as e:
+                LogUtils.error(
+                    f"Worker {worker.name} result reporting failed: {e}", self.__class__.__name__
+                )
+        finally:
+            # 收回若撞上正在执行的这一次，销毁必须发生在结算之后，成功与失败都一样。
+            self._notify_settled(worker)
+
+    def _notify_settled(self, worker) -> None:
+        """Notify settlement listeners. A listener failure MUST NOT undo settlement."""
+        with self._lock:
+            listeners = list(self._settle_listeners)
+        for listener in listeners:
+            try:
+                listener(worker)
+            except Exception as e:
+                LogUtils.error(
+                    f"Worker {worker.name} settlement listener failed: {e}",
+                    self.__class__.__name__,
+                )
 
     def run_and_settle(self, worker: BaseWorker) -> None:
         """Execute once on a worker thread and settle.
@@ -578,6 +646,8 @@ class WorkerDispatchCore:
         with self._lock:
             self.workers = []
             self.worker_props.clear()
+            self._unsettled.clear()
+            self._removed.clear()
             self._policy_cache.clear()
             self._period_base = None
             self._ticks.clear()

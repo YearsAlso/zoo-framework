@@ -56,6 +56,8 @@ class MyWorker(BaseWorker):
 if __name__ == "__main__":
     master = Master()
     master.register_worker("MyWorker", MyWorker)  # 注册的是**类**，见下
+    # 收回使用注册名。正在执行时不会强制结束这一次，等它自己结束后再销毁。
+    # master.unregister_worker("MyWorker")
     master.run()
 ```
 

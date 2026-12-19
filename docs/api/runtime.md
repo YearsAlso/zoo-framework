@@ -14,6 +14,7 @@ from zoo_framework.core import Master
       members:
         - __init__
         - register_worker
+        - unregister_worker
         - run
         - shutdown
         - get_health_report
