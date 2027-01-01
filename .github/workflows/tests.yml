@@ -45,7 +45,7 @@ jobs:
         run: pytest --cov=zoo_framework --cov-report=term-missing --cov-report=html --cov-report=xml --cov-fail-under=30
 
       - name: Upload coverage report
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
         # codecov v3 经 GITHUB_TOKEN 上传；若以后升级 v4+ 需补 CODECOV_TOKEN
         with:
           files: ./coverage.xml
